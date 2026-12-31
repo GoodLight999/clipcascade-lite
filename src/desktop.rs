@@ -213,6 +213,8 @@ enum UiEvent {
     Network(Event),
     Clipboard {
         sequence: u32,
+        epoch: u64,
+        manual: bool,
         result: Result<Option<ClipboardSnapshot>>,
     },
     Applied {
@@ -223,6 +225,21 @@ enum UiEvent {
         size: usize,
         result: Result<Option<PathBuf>>,
     },
+}
+
+// 手動送信で除外設定を無視できるのは、押した瞬間の内容だけ。
+#[derive(Default)]
+struct ManualSend(Option<u32>);
+
+impl ManualSend {
+    fn request(&mut self, sequence: u32) {
+        // Windows が番号を取得できなければ 0。内容を特定できないので除外を保つ。
+        self.0 = (sequence != 0).then_some(sequence);
+    }
+
+    fn take_for(&mut self, sequence: u32) -> bool {
+        self.0.take() == Some(sequence)
+    }
 }
 
 struct ClipboardSnapshot {
@@ -344,7 +361,7 @@ struct App {
     clipboard_burst: ClipboardBurst,
     read_in_progress: bool,
     read_pending: bool,
-    manual_send: bool,
+    manual_send: ManualSend,
     apply_in_progress: bool,
     next_received: Option<Arc<Content>>,
     epoch: Arc<AtomicU64>,
@@ -382,7 +399,7 @@ impl App {
             clipboard_burst: ClipboardBurst::default(),
             read_in_progress: false,
             read_pending: false,
-            manual_send: false,
+            manual_send: ManualSend::default(),
             apply_in_progress: false,
             next_received: None,
             epoch: Arc::new(AtomicU64::new(0)),
@@ -1110,7 +1127,7 @@ impl App {
         self.peer_count = 0;
         self.relay_ready = false;
         self.read_pending = false;
-        self.manual_send = false;
+        self.manual_send = ManualSend::default();
         unsafe {
             KillTimer(self.window, READ_TIMER);
         }
@@ -1214,7 +1231,7 @@ impl App {
                     self.next_received = None;
                     self.sequence = unsafe { GetClipboardSequenceNumber() };
                     self.read_pending = false;
-                    self.manual_send = false;
+                    self.manual_send = ManualSend::default();
                     self.detail(if paused {
                         "同期を再開しました"
                     } else {
@@ -1268,14 +1285,15 @@ impl App {
             return;
         }
         let sequence = unsafe { GetClipboardSequenceNumber() };
+        if force {
+            self.manual_send.request(sequence);
+        }
         if self.apply_in_progress {
-            self.manual_send |= force;
             return;
         }
-        if force || self.sequence != sequence {
+        if force || self.manual_send.0 == Some(sequence) || self.sequence != sequence {
             self.sequence = sequence;
             self.read_pending = true;
-            self.manual_send |= force;
             unsafe {
                 SetTimer(self.window, READ_TIMER, READ_DELAY_MS, None);
             }
@@ -1302,18 +1320,23 @@ impl App {
         let sequence = self.sequence;
         let sharing = active.sharing;
         let excluded_apps = active.excluded_apps.clone();
-        let respect_exclusion = !self.manual_send;
+        let manual = self.manual_send.take_for(sequence);
+        let epoch = self.epoch.load(Ordering::Relaxed);
         let thread = std::thread::Builder::new()
             .name("clipcascade-clipboard".into())
             .spawn(move || {
-                let result =
-                    clipboard::read(sharing, respect_exclusion, &excluded_apps).map(|content| {
-                        content.map(|content| ClipboardSnapshot {
-                            fingerprint: content.fingerprint(),
-                            content,
-                        })
-                    });
-                reporter.post(UiEvent::Clipboard { sequence, result });
+                let result = clipboard::read(sharing, !manual, &excluded_apps).map(|content| {
+                    content.map(|content| ClipboardSnapshot {
+                        fingerprint: content.fingerprint(),
+                        content,
+                    })
+                });
+                reporter.post(UiEvent::Clipboard {
+                    sequence,
+                    epoch,
+                    manual,
+                    result,
+                });
             });
         if thread.is_err() {
             self.read_in_progress = false;
@@ -1477,10 +1500,15 @@ impl App {
                     if let Some(next) = self.next_received.take() {
                         self.apply_received(next);
                     } else {
-                        self.schedule_read(self.manual_send);
+                        self.schedule_read(false);
                     }
                 }
-                UiEvent::Clipboard { sequence, result } => {
+                UiEvent::Clipboard {
+                    sequence,
+                    epoch,
+                    manual,
+                    result,
+                } => {
                     self.read_in_progress = false;
                     let current_sequence = unsafe { GetClipboardSequenceNumber() };
                     if self.sequence != current_sequence {
@@ -1489,13 +1517,14 @@ impl App {
                     let Some(active) = &self.active else {
                         continue;
                     };
-                    if sequence == current_sequence
+                    if epoch == self.epoch.load(Ordering::Relaxed)
+                        && sequence == current_sequence
                         && sequence == self.sequence
+                        && self.manual_send.0 != Some(sequence)
                         && self.transport_ready()
                         && !self.apply_in_progress
                         && !*active.paused.borrow()
                     {
-                        let manual = std::mem::take(&mut self.manual_send);
                         match result {
                             Ok(Some(snapshot))
                                 if self
@@ -2043,6 +2072,23 @@ mod tests {
         assert!(should_auto_connect(&profile));
         profile.remember_password = false;
         assert!(!should_auto_connect(&profile));
+    }
+
+    #[test]
+    fn manual_send_applies_to_one_snapshot_only() {
+        let mut pending = ManualSend::default();
+        assert!(!pending.take_for(40));
+        pending.request(0);
+        assert!(!pending.take_for(0));
+        pending.request(41);
+        assert!(!pending.take_for(42)); // 別のアプリからコピーされた
+        assert!(!pending.take_for(41)); // 失効した指定は戻らない
+        pending.request(43);
+        assert!(pending.take_for(43));
+        assert!(!pending.take_for(43));
+        pending.request(44);
+        pending.request(45);
+        assert!(pending.take_for(45));
     }
 
     #[test]
